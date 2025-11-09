@@ -137,16 +137,14 @@ class TelnetSession:
     
     def broadcast(self, data):
         """Send data to all connected clients"""
-        dead_clients = []
-        for client in self.clients:
+        for client in self.clients[:]:  # Use slice to avoid modification during iteration
             try:
                 client.socket.sendall(data)
-            except:
-                dead_clients.append(client)
-        
-        # Clean up dead clients
-        for client in dead_clients:
-            self.remove_client(client)
+            except Exception as e:
+                # Socket error - client is disconnected
+                # Don't call remove_client here, let the main loop handle it
+                # via recv() returning empty data
+                self.logger.debug(f"Broadcast failed to client {client.addr}: {e}")
     
     def send_to_telnet(self, data):
         """Send data to telnet session"""
@@ -295,21 +293,10 @@ class TTXServer:
                 try:
                     readable, _, exceptional = select.select(read_sockets, [], read_sockets, 1.0)
                 except (OSError, ValueError) as e:
-                    # File descriptor became invalid, clean up
-                    self.logger.debug(f"Select error (cleaning up invalid descriptors): {e}")
-                    # Clean up any invalid client sockets
-                    for sock in list(self.clients.keys()):
-                        try:
-                            sock.fileno()
-                        except:
-                            self.remove_client(sock)
-                    # Mark sessions with invalid stdout as not running
-                    for session in list(self.sessions.values()):
-                        if session.process and session.process.stdout:
-                            try:
-                                session.process.stdout.fileno()
-                            except:
-                                session.running = False
+                    # File descriptor became invalid between check and select
+                    # Just skip this iteration and let next loop clean up naturally
+                    self.logger.debug(f"Select error (will retry): {e}")
+                    time.sleep(0.1)
                     continue
                 
                 for s in readable:
@@ -355,6 +342,7 @@ class TTXServer:
         try:
             data = sock.recv(4096)
             if not data:
+                self.logger.info(f"Client {client.addr} disconnected (recv returned empty)")
                 self.remove_client(sock)
                 return
             
