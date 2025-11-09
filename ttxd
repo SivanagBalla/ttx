@@ -75,6 +75,9 @@ class TelnetSession:
             self.logger.info(f"Client {client.addr} is primary for {self.ip}:{self.port}")
         else:
             client.is_primary = False
+            # Secondary clients have read-write enabled by default
+            if not client.read_write:
+                client.read_write = True
             self.logger.info(f"Client {client.addr} is secondary for {self.ip}:{self.port}")
         
         self.clients.append(client)
@@ -219,14 +222,29 @@ class TTXServer:
         while self.running:
             try:
                 # Build list of sockets to monitor
-                read_sockets = [self.server_socket] + list(self.clients.keys())
+                read_sockets = [self.server_socket]
+                
+                # Add client sockets - filter out invalid ones
+                for sock in list(self.clients.keys()):
+                    try:
+                        # Check if socket is still valid
+                        sock.fileno()
+                        read_sockets.append(sock)
+                    except (OSError, ValueError):
+                        # Socket is closed, remove client
+                        if sock in self.clients:
+                            self.remove_client(sock)
                 
                 # Add telnet process outputs
                 for session in self.sessions.values():
                     if session.process and session.running and session.process.stdout:
                         # Check if stdout is valid (not closed)
-                        if session.process.stdout.fileno() >= 0:
-                            read_sockets.append(session.process.stdout)
+                        try:
+                            if session.process.stdout.fileno() >= 0:
+                                read_sockets.append(session.process.stdout)
+                        except (OSError, ValueError):
+                            # File descriptor is closed or invalid
+                            session.running = False
                 
                 readable, _, exceptional = select.select(read_sockets, [], read_sockets, 1.0)
                 
