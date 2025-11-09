@@ -6,7 +6,7 @@ A client-server utility that allows multiple users to share the same telnet sess
 
 - **Multiple Connections**: Multiple clients can connect to the same telnet session
 - **Primary/Secondary Model**: First client is primary; others are secondary
-- **Read-Only Mode**: Secondary clients are read-only by default (can be enabled with `-rw`)
+- **Read-Write by Default**: Secondary clients have read-write enabled by default
 - **Command Mode**: Server-side commands accessible via Ctrl+]
 - **Session Management**: Automatic cleanup when primary client disconnects
 - **Logging**: Comprehensive logging to file and console
@@ -91,16 +91,17 @@ $ ./ttx 192.168.1.1 23 -rw
 
 Press **Ctrl+]** to enter command mode. Available commands:
 
-| Command  | Description |
-|----------|-------------|
-| `quit`   | Exit client (if primary, closes telnet session for all) |
-| `prim`   | Make current client primary |
-| `second` | Demote current client to secondary, promote next client |
-| `clist`  | List all connected clients with status |
-| `enable` | Enable input from secondary client (read-write mode) |
-| `disable`| Disable input from secondary client (read-only mode) |
+| Command  | Alias | Description |
+|----------|-------|-------------|
+| `quit`   | `q`   | Exit client (if primary, closes telnet session for all) |
+| `prim`   |       | Make current client primary |
+| `second` |       | Demote current client to secondary, promote next client |
+| `clist`  |       | List all connected clients with status |
+| `enable` |       | Enable input from secondary client (read-write mode) |
+| `disable`|       | Disable input from secondary client (read-only mode) |
+| `send break` | `send brk` | Send telnet break signal to session |
 
-Any other command is passed to the telnet session itself.
+Unknown commands will show an error and list available commands.
 
 ### Command Mode Example
 
@@ -109,10 +110,12 @@ Any other command is passed to the telnet session itself.
 telnet> clist
 
 === Client List ===
-* 1. 127.0.0.1:54321 [RW] idle:5s
-  2. 127.0.0.1:54322 [RO] idle:120s
-  3. 127.0.0.1:54323 [RW] idle:45s
+* 1. main:0.1 [RW] idle:0d-00:00:05
++ 2. main:1.0 [RW] idle:0d-00:00:00
+  3. 127.0.0.1:54322 [RO] idle:0d-00:02:00
 ===================
+
+Note: '*' = primary client, '+' = current client, idle time format is Xd-HH:MM:SS
 
 telnet> quit
 Closing session...
@@ -146,9 +149,10 @@ Configuration can be overridden with command-line options.
 
 ### Read-Only vs Read-Write
 - **Primary**: Always has read-write access
-- **Secondary (default)**: Read-only, sees all output but input is ignored
-- **Secondary with `-rw`**: Can send input to telnet session
-- Use `enable`/`disable` commands to toggle during session
+- **Secondary (default)**: Read-write enabled by default
+- **Secondary with `-rw`**: Explicitly enable read-write (redundant, kept for compatibility)
+- Use `enable`/`disable` commands in command mode to toggle during session
+- Read-only clients will be notified if they type >5 chars or hit enter 3 times
 
 ## Logging
 
@@ -171,13 +175,18 @@ Log levels: DEBUG, INFO, WARNING, ERROR
 - Review server logs: `tail -f ttxd.log`
 
 ### Input Not Working
-- Ensure you're not in read-only mode (secondary without `-rw`)
-- Use `clist` command to check your status
-- Use `enable` command to enable input
+- Check if you're in read-only mode using `clist` command (Ctrl+])
+- Use `enable` command in command mode to enable input
+- Primary client always has input enabled
 
 ### Terminal Display Issues
 - Client uses raw mode; if disconnected abnormally, run: `reset`
-- Or reconnect and disconnect cleanly with Ctrl+] then `quit`
+- Or reconnect and disconnect cleanly with Ctrl+] then `quit` or `q`
+
+### Paste Not Working
+- Paste support is enabled by default
+- Large pastes are sent as a batch to the telnet session
+- If you see only the first character, ensure you're using the latest version
 
 ## Architecture Notes
 
@@ -186,6 +195,8 @@ Log levels: DEBUG, INFO, WARNING, ERROR
 - TCP connections between server and clients
 - Unbuffered I/O for real-time responsiveness
 - Automatic cleanup of dead connections
+- Client uses non-blocking I/O for paste support
+- Tmux pane detection via PID and tty matching
 
 ## License
 
