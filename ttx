@@ -54,6 +54,12 @@ def main():
     except:
         pass
     
+    # Set stdin to non-blocking mode for paste support
+    import fcntl
+    stdin_fd = sys.stdin.fileno()
+    stdin_fl = fcntl.fcntl(stdin_fd, fcntl.F_GETFL)
+    fcntl.fcntl(stdin_fd, fcntl.F_SETFL, stdin_fl | os.O_NONBLOCK)
+    
     try:
         # Main loop
         while True:
@@ -62,11 +68,23 @@ def main():
             
             for source in readable:
                 if source == sys.stdin:
-                    # Read from stdin and send to server
-                    char = sys.stdin.read(1)
-                    if not char:
+                    # Read all available input from stdin (for paste support)
+                    chars = []
+                    try:
+                        while True:
+                            char = sys.stdin.read(1)
+                            if not char:
+                                break
+                            chars.append(char)
+                    except IOError:
+                        # No more data available
+                        pass
+                    
+                    if not chars:
                         return
-                    sock.sendall(char.encode())
+                    
+                    # Send all characters at once
+                    sock.sendall(''.join(chars).encode())
                     
                 elif source == sock:
                     # Receive from server and write to stdout
