@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+"""
+TTX Client - Telnet multiplexer client
+Connects to ttxd server to share telnet sessions
+"""
+
+import socket
+import select
+import sys
+import termios
+import tty
+import argparse
+import os
+
+SERVER_HOST = 'localhost'
+SERVER_PORT = 6000
+
+def main():
+    parser = argparse.ArgumentParser(description='TTX Client - Connect to telnet multiplexer')
+    parser.add_argument('ip', help='Target IP address')
+    parser.add_argument('port', type=int, help='Target port')
+    parser.add_argument('-rw', action='store_true', help='Enable read-write mode (default is read-only for secondary)')
+    parser.add_argument('-s', '--server', default=SERVER_HOST, help='TTX server address')
+    parser.add_argument('-p', '--server-port', type=int, default=SERVER_PORT, help='TTX server port')
+    
+    args = parser.parse_args()
+    
+    # Connect to server
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.connect((args.server, args.server_port))
+    except Exception as e:
+        print(f"Failed to connect to server: {e}", file=sys.stderr)
+        sys.exit(1)
+    
+    # Receive greeting
+    try:
+        greeting = sock.recv(1024)
+        # Don't print the protocol greeting
+    except:
+        pass
+    
+    # Send connection info
+    mode = 'rw' if args.rw else 'ro'
+    conn_info = f"{args.ip}:{args.port}:{mode}\n"
+    sock.sendall(conn_info.encode())
+    
+    # Set terminal to raw mode
+    old_settings = None
+    try:
+        old_settings = termios.tcgetattr(sys.stdin)
+        tty.setraw(sys.stdin.fileno())
+    except:
+        pass
+    
+    try:
+        # Main loop
+        while True:
+            # Wait for input from stdin or socket
+            readable, _, _ = select.select([sys.stdin, sock], [], [])
+            
+            for source in readable:
+                if source == sys.stdin:
+                    # Read from stdin and send to server
+                    char = sys.stdin.read(1)
+                    if not char:
+                        return
+                    sock.sendall(char.encode())
+                    
+                elif source == sock:
+                    # Receive from server and write to stdout
+                    data = sock.recv(4096)
+                    if not data:
+                        return
+                    sys.stdout.write(data.decode('utf-8', errors='replace'))
+                    sys.stdout.flush()
+                    
+    except KeyboardInterrupt:
+        pass
+    except Exception as e:
+        print(f"\nError: {e}", file=sys.stderr)
+    finally:
+        # Restore terminal settings
+        if old_settings:
+            try:
+                termios.tcsetattr(sys.stdin, termios.TCSADRAIN, old_settings)
+            except:
+                pass
+        
+        sock.close()
+        print("\nDisconnected")
+
+
+if __name__ == '__main__':
+    main()

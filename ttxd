@@ -1,0 +1,579 @@
+#!/nobackup/siballa/py311/bin/python3
+"""
+TTX Server (ttxd) - Telnet multiplexer server
+Allows multiple clients to share the same telnet session
+"""
+
+import socket
+import select
+import subprocess
+import threading
+import argparse
+import logging
+import sys
+import os
+import json
+import time
+from datetime import datetime
+
+CONFIG_FILE = 'ttxd.conf'
+LOG_FILE = 'ttxd.log'
+
+class TelnetSession:
+    def __init__(self, ip, port, logger):
+        self.ip = ip
+        self.port = port
+        self.logger = logger
+        self.process = None
+        self.clients = []
+        self.primary_client = None
+        self.running = False
+        
+    def start(self):
+        """Start telnet process"""
+        try:
+            self.process = subprocess.Popen(
+                ['telnet', self.ip, str(self.port)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                bufsize=0
+            )
+            self.running = True
+            self.logger.info(f"Started telnet session to {self.ip}:{self.port}")
+            return True
+        except Exception as e:
+            self.logger.error(f"Failed to start telnet: {e}")
+            return False
+    
+    def stop(self):
+        """Stop telnet process"""
+        if self.process:
+            try:
+                # Try to send quit command to telnet
+                self.process.stdin.write(b'\x1d')  # Ctrl+]
+                self.process.stdin.write(b'quit\n')
+                self.process.stdin.flush()
+                time.sleep(0.5)
+            except:
+                pass
+            
+            try:
+                self.process.terminate()
+                self.process.wait(timeout=2)
+            except:
+                self.process.kill()
+            
+            self.running = False
+            self.logger.info(f"Stopped telnet session to {self.ip}:{self.port}")
+    
+    def add_client(self, client):
+        """Add a client to this session"""
+        if not self.clients:
+            self.primary_client = client
+            client.is_primary = True
+            self.logger.info(f"Client {client.addr} is primary for {self.ip}:{self.port}")
+        else:
+            client.is_primary = False
+            self.logger.info(f"Client {client.addr} is secondary for {self.ip}:{self.port}")
+        
+        self.clients.append(client)
+        client.session = self
+        
+        # Notify about other clients
+        if len(self.clients) > 1:
+            count = len(self.clients) - 1
+            try:
+                client.socket.sendall(f"\r\n[{count} more client{'s' if count > 1 else ''} active]\r\n".encode())
+            except:
+                pass
+    
+    def remove_client(self, client):
+        """Remove a client from this session"""
+        if client in self.clients:
+            self.clients.remove(client)
+            self.logger.info(f"Removed client {client.addr} from {self.ip}:{self.port}")
+            
+            # If primary disconnects, close session and all clients
+            if client == self.primary_client:
+                self.logger.info(f"Primary client disconnected, closing session {self.ip}:{self.port}")
+                # Send quit to telnet
+                try:
+                    if self.process and self.running:
+                        self.process.stdin.write(b'\x1d')  # Ctrl+]
+                        self.process.stdin.write(b'quit\n')
+                        self.process.stdin.flush()
+                except:
+                    pass
+                
+                # Close all other clients
+                for c in self.clients[:]:
+                    c.close()
+                self.stop()
+                return True
+            
+            # If no clients left, stop session
+            if not self.clients:
+                self.stop()
+                return True
+            
+            # Promote next client to primary if needed
+            if not self.primary_client or self.primary_client not in self.clients:
+                if self.clients:
+                    self.primary_client = self.clients[0]
+                    self.primary_client.is_primary = True
+                    self.logger.info(f"Promoted client {self.primary_client.addr} to primary")
+        
+        return len(self.clients) == 0
+    
+    def broadcast(self, data):
+        """Send data to all connected clients"""
+        dead_clients = []
+        for client in self.clients:
+            try:
+                client.socket.sendall(data)
+            except:
+                dead_clients.append(client)
+        
+        # Clean up dead clients
+        for client in dead_clients:
+            self.remove_client(client)
+    
+    def send_to_telnet(self, data):
+        """Send data to telnet session"""
+        if self.process and self.running:
+            try:
+                self.process.stdin.write(data)
+                self.process.stdin.flush()
+            except Exception as e:
+                self.logger.error(f"Error writing to telnet: {e}")
+
+
+class Client:
+    def __init__(self, socket, addr, logger):
+        self.socket = socket
+        self.addr = addr
+        self.logger = logger
+        self.session = None
+        self.is_primary = False
+        self.read_write = False
+        self.command_mode = False
+        self.command_buffer = ""
+        self.last_input_time = time.time()
+        
+        # Get tmux info
+        self.tmux_info = self.get_tmux_info()
+    
+    def get_tmux_info(self):
+        """Try to get tmux pane information for this client"""
+        try:
+            # This is tricky - we'd need the client to send us this info
+            # For now, return None
+            return None
+        except:
+            return None
+    
+    def close(self):
+        """Close client connection"""
+        try:
+            self.socket.close()
+        except:
+            pass
+
+
+class TTXServer:
+    def __init__(self, host, port, logger):
+        self.host = host
+        self.port = port
+        self.logger = logger
+        self.sessions = {}  # key: (ip, port), value: TelnetSession
+        self.clients = {}  # key: socket, value: Client
+        self.running = False
+        self.server_socket = None
+    
+    def start(self):
+        """Start the server"""
+        self.server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.server_socket.bind((self.host, self.port))
+        self.server_socket.listen(5)
+        self.running = True
+        
+        self.logger.info(f"TTX Server listening on {self.host}:{self.port}")
+        print(f"TTX Server listening on {self.host}:{self.port}")
+        
+        self.run()
+    
+    def run(self):
+        """Main server loop"""
+        sockets_list = [self.server_socket]
+        
+        while self.running:
+            try:
+                # Build list of sockets to monitor
+                read_sockets = [self.server_socket] + list(self.clients.keys())
+                
+                # Add telnet process outputs
+                for session in self.sessions.values():
+                    if session.process and session.running:
+                        read_sockets.append(session.process.stdout)
+                
+                readable, _, exceptional = select.select(read_sockets, [], read_sockets, 1.0)
+                
+                for s in readable:
+                    if s == self.server_socket:
+                        self.accept_client()
+                    elif s in self.clients:
+                        self.handle_client_data(s)
+                    else:
+                        # Telnet output
+                        self.handle_telnet_output(s)
+                
+                for s in exceptional:
+                    if s in self.clients:
+                        self.remove_client(s)
+                        
+            except KeyboardInterrupt:
+                self.logger.info("Server interrupted by user")
+                break
+            except Exception as e:
+                self.logger.error(f"Error in main loop: {e}")
+        
+        self.cleanup()
+    
+    def accept_client(self):
+        """Accept new client connection"""
+        try:
+            client_socket, client_addr = self.server_socket.accept()
+            client = Client(client_socket, client_addr, self.logger)
+            self.clients[client_socket] = client
+            self.logger.info(f"New client connected from {client_addr}")
+            
+            # Send greeting and wait for connection info
+            client_socket.sendall(b"TTX Ready. Send IP:PORT:MODE\n")
+        except Exception as e:
+            self.logger.error(f"Error accepting client: {e}")
+    
+    def handle_client_data(self, sock):
+        """Handle data from client"""
+        client = self.clients.get(sock)
+        if not client:
+            return
+        
+        try:
+            data = sock.recv(4096)
+            if not data:
+                self.remove_client(sock)
+                return
+            
+            # If client hasn't joined a session yet
+            if not client.session:
+                self.handle_client_init(client, data)
+                return
+            
+            # Update last input time
+            if not client.command_mode:
+                client.last_input_time = time.time()
+            
+            # Check for Ctrl+] (0x1d)
+            if b'\x1d' in data:
+                client.command_mode = True
+                client.command_buffer = ""
+                sock.sendall(b"\r\ntelnet> ")
+                return
+            
+            # Handle command mode
+            if client.command_mode:
+                self.handle_command_mode(client, data)
+                return
+            
+            # Normal mode - send to telnet if read-write enabled
+            if client.read_write or client.is_primary:
+                client.session.send_to_telnet(data)
+                
+        except Exception as e:
+            self.logger.error(f"Error handling client data: {e}")
+            self.remove_client(sock)
+    
+    def handle_client_init(self, client, data):
+        """Handle initial client connection data (IP:PORT:MODE)"""
+        try:
+            msg = data.decode().strip()
+            parts = msg.split(':')
+            
+            if len(parts) < 2:
+                client.socket.sendall(b"Invalid format. Use IP:PORT or IP:PORT:rw\n")
+                self.remove_client(client.socket)
+                return
+            
+            ip = parts[0]
+            port = int(parts[1])
+            mode = parts[2] if len(parts) > 2 else 'ro'
+            
+            client.read_write = (mode == 'rw')
+            
+            # Find or create session
+            session_key = (ip, port)
+            if session_key not in self.sessions:
+                session = TelnetSession(ip, port, self.logger)
+                if not session.start():
+                    client.socket.sendall(b"Failed to start telnet session\n")
+                    self.remove_client(client.socket)
+                    return
+                self.sessions[session_key] = session
+            else:
+                session = self.sessions[session_key]
+            
+            session.add_client(client)
+            
+        except Exception as e:
+            self.logger.error(f"Error in client init: {e}")
+            client.socket.sendall(f"Error: {e}\n".encode())
+            self.remove_client(client.socket)
+    
+    def handle_command_mode(self, client, data):
+        """Handle command mode input"""
+        try:
+            text = data.decode()
+            
+            for char in text:
+                if char == '\n' or char == '\r':
+                    # Execute command
+                    cmd = client.command_buffer.strip()
+                    if cmd:
+                        self.execute_command(client, cmd)
+                    client.command_buffer = ""
+                    
+                    if client.command_mode:  # May have been changed by quit command
+                        client.socket.sendall(b"telnet> ")
+                elif char == '\x7f' or char == '\b':  # Backspace
+                    if client.command_buffer:
+                        client.command_buffer = client.command_buffer[:-1]
+                        client.socket.sendall(b'\b \b')
+                else:
+                    client.command_buffer += char
+                    client.socket.sendall(char.encode())
+                    
+        except Exception as e:
+            self.logger.error(f"Error in command mode: {e}")
+    
+    def execute_command(self, client, cmd):
+        """Execute a command mode command"""
+        self.logger.info(f"Client {client.addr} executing command: {cmd}")
+        
+        if cmd == 'quit':
+            client.command_mode = False
+            if client.is_primary:
+                # Primary quit closes session
+                client.socket.sendall(b"\r\nClosing session...\r\n")
+                if client.session:
+                    client.session.remove_client(client)
+            self.remove_client(client.socket)
+            
+        elif cmd == 'prim':
+            if client.session:
+                # Make this client primary
+                if client.session.primary_client:
+                    client.session.primary_client.is_primary = False
+                client.is_primary = True
+                client.session.primary_client = client
+                client.command_mode = False
+                client.socket.sendall(b"\r\nYou are now primary\r\n")
+                self.logger.info(f"Client {client.addr} is now primary")
+            
+        elif cmd == 'second':
+            if client.session and client.is_primary:
+                client.is_primary = False
+                # Find next client to be primary
+                for c in client.session.clients:
+                    if c != client:
+                        c.is_primary = True
+                        client.session.primary_client = c
+                        self.logger.info(f"Client {c.addr} promoted to primary")
+                        break
+                client.command_mode = False
+                client.socket.sendall(b"\r\nYou are now secondary\r\n")
+            
+        elif cmd == 'clist':
+            self.send_client_list(client)
+            
+        elif cmd == 'enable':
+            client.read_write = True
+            client.command_mode = False
+            client.socket.sendall(b"\r\nInput enabled\r\n")
+            
+        elif cmd == 'disable':
+            client.read_write = False
+            client.command_mode = False
+            client.socket.sendall(b"\r\nInput disabled (read-only)\r\n")
+            
+        else:
+            # Unknown command, pass to telnet
+            client.command_mode = False
+            if client.session:
+                client.session.send_to_telnet(b'\x1d')  # Ctrl+]
+                client.session.send_to_telnet((cmd + '\n').encode())
+            client.socket.sendall(b"\r\n")
+    
+    def send_client_list(self, client):
+        """Send list of clients for this session"""
+        if not client.session:
+            client.socket.sendall(b"\r\nNo session\r\n")
+            return
+        
+        lines = ["\r\n=== Client List ==="]
+        current_time = time.time()
+        
+        for i, c in enumerate(client.session.clients, 1):
+            marker = '*' if c.is_primary else ' '
+            mode = 'RW' if (c.read_write or c.is_primary) else 'RO'
+            idle_secs = int(current_time - c.last_input_time)
+            
+            if c.tmux_info:
+                info = c.tmux_info
+            else:
+                info = f"{c.addr[0]}:{c.addr[1]}"
+            
+            lines.append(f"{marker} {i}. {info} [{mode}] idle:{idle_secs}s")
+        
+        lines.append("===================\r\n")
+        client.socket.sendall('\r\n'.join(lines).encode())
+    
+    def handle_telnet_output(self, telnet_stdout):
+        """Handle output from telnet process"""
+        # Find which session this belongs to
+        for session in self.sessions.values():
+            if session.process and session.process.stdout == telnet_stdout:
+                try:
+                    data = telnet_stdout.read(4096)
+                    if data:
+                        session.broadcast(data)
+                    else:
+                        # Telnet closed
+                        self.logger.info(f"Telnet session {session.ip}:{session.port} closed")
+                        session.running = False
+                        # Close all clients
+                        for client in session.clients[:]:
+                            client.socket.sendall(b"\r\n[Session closed]\r\n")
+                            self.remove_client(client.socket)
+                except Exception as e:
+                    self.logger.error(f"Error reading telnet output: {e}")
+                break
+    
+    def remove_client(self, sock):
+        """Remove and cleanup client"""
+        client = self.clients.get(sock)
+        if client:
+            if client.session:
+                empty = client.session.remove_client(client)
+                if empty:
+                    # Remove empty session
+                    session_key = (client.session.ip, client.session.port)
+                    if session_key in self.sessions:
+                        del self.sessions[session_key]
+            
+            client.close()
+            del self.clients[sock]
+    
+    def cleanup(self):
+        """Cleanup on shutdown"""
+        self.logger.info("Shutting down server...")
+        
+        # Close all sessions
+        for session in self.sessions.values():
+            session.stop()
+        
+        # Close all clients
+        for client in list(self.clients.values()):
+            client.close()
+        
+        if self.server_socket:
+            self.server_socket.close()
+        
+        self.logger.info("Server shutdown complete")
+
+
+def load_config():
+    """Load configuration from file"""
+    defaults = {
+        'port': 6000,
+        'loglevel': 'INFO'
+    }
+    
+    if os.path.exists(CONFIG_FILE):
+        try:
+            with open(CONFIG_FILE, 'r') as f:
+                config = json.load(f)
+                defaults.update(config)
+        except Exception as e:
+            print(f"Warning: Could not load config file: {e}")
+    else:
+        # Create default config
+        try:
+            with open(CONFIG_FILE, 'w') as f:
+                json.dump(defaults, f, indent=2)
+            print(f"Created default config file: {CONFIG_FILE}")
+        except Exception as e:
+            print(f"Warning: Could not create config file: {e}")
+    
+    return defaults
+
+
+def setup_logging(loglevel):
+    """Setup logging to file and console"""
+    level = getattr(logging, loglevel.upper(), logging.INFO)
+    
+    # Create logger
+    logger = logging.getLogger('ttxd')
+    logger.setLevel(level)
+    
+    # File handler
+    fh = logging.FileHandler(LOG_FILE)
+    fh.setLevel(level)
+    
+    # Console handler
+    ch = logging.StreamHandler()
+    ch.setLevel(level)
+    
+    # Formatter
+    formatter = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
+    fh.setFormatter(formatter)
+    ch.setFormatter(formatter)
+    
+    logger.addHandler(fh)
+    logger.addHandler(ch)
+    
+    return logger
+
+
+def main():
+    parser = argparse.ArgumentParser(description='TTX Server - Telnet Multiplexer')
+    parser.add_argument('-p', '--port', type=int, help='Port to listen on')
+    parser.add_argument('-l', '--loglevel', choices=['DEBUG', 'INFO', 'WARNING', 'ERROR'],
+                       help='Log level')
+    
+    args = parser.parse_args()
+    
+    # Load config
+    config = load_config()
+    
+    # Override with command line args
+    if args.port:
+        config['port'] = args.port
+    if args.loglevel:
+        config['loglevel'] = args.loglevel
+    
+    # Setup logging
+    logger = setup_logging(config['loglevel'])
+    
+    # Start server
+    try:
+        server = TTXServer('0.0.0.0', config['port'], logger)
+        server.start()
+    except Exception as e:
+        logger.error(f"Server error: {e}")
+        sys.exit(1)
+
+
+if __name__ == '__main__':
+    main()
