@@ -30,7 +30,7 @@ def main():
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.connect((args.server, args.server_port))
     except Exception as e:
-        print(f"Failed to connect to server: {e}", file=sys.stderr)
+        print("Failed to connect to server: {}".format(e), file=sys.stderr)
         sys.exit(1)
     
     # Receive greeting
@@ -42,7 +42,7 @@ def main():
     
     # Send connection info
     mode = 'rw' if args.rw else 'ro'
-    conn_info = f"{args.ip}:{args.port}:{mode}\n"
+    conn_info = "{}:{}:{}\n".format(args.ip, args.port, mode)
     sock.sendall(conn_info.encode())
     
     # Set terminal to raw mode
@@ -78,7 +78,7 @@ def main():
     except KeyboardInterrupt:
         pass
     except Exception as e:
-        print(f"\nError: {e}", file=sys.stderr)
+        print("\nError: {}".format(e), file=sys.stderr)
     finally:
         # Restore terminal settings
         if old_settings:
