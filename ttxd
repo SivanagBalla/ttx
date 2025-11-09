@@ -80,11 +80,14 @@ class TelnetSession:
         self.clients.append(client)
         client.session = self
         
-        # Notify about other clients
+        # Notify about other clients for secondary
         if len(self.clients) > 1:
             count = len(self.clients) - 1
             try:
-                client.socket.sendall(f"\r\n[{count} more client{'s' if count > 1 else ''} active]\r\n".encode())
+                msg = f"Connected to {self.ip} {self.port} as secondary.\r\n"
+                msg += f"[{count} more client{'s' if count > 1 else ''} active]\r\n"
+                msg += "Escape character is '^]'.\r\n"
+                client.socket.sendall(msg.encode())
             except:
                 pass
     
