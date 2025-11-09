@@ -40,9 +40,10 @@ def main():
     except:
         pass
     
-    # Send connection info
+    # Send connection info including PID
     mode = 'rw' if args.rw else 'ro'
-    conn_info = "{}:{}:{}\n".format(args.ip, args.port, mode)
+    pid = os.getpid()
+    conn_info = "{}:{}:{}:{}\n".format(args.ip, args.port, mode, pid)
     sock.sendall(conn_info.encode())
     
     # Set terminal to raw mode

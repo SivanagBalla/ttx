@@ -166,22 +166,65 @@ class Client:
         self.command_mode = False
         self.command_buffer = ""
         self.last_input_time = time.time()
+        self.client_pid = None
         
         # Read-only mode tracking
         self.ro_char_count = 0
         self.ro_enter_count = 0
         self.ro_notified = False
         
-        # Get tmux info
-        self.tmux_info = self.get_tmux_info()
+        # Tmux info (will be populated after client sends PID)
+        self.tmux_info = None
     
     def get_tmux_info(self):
-        """Try to get tmux pane information for this client"""
-        try:
-            # This is tricky - we'd need the client to send us this info
-            # For now, return None
+        """Get tmux pane information for this client using PID"""
+        if not self.client_pid:
             return None
-        except:
+        
+        try:
+            # Get process info for the client PID
+            ps_output = subprocess.check_output(
+                ['ps', '-p', str(self.client_pid), '-o', 'tty=,args='],
+                stderr=subprocess.DEVNULL
+            ).decode().strip()
+            
+            if not ps_output:
+                return None
+            
+            # Parse ps output
+            parts = ps_output.split(None, 1)
+            if len(parts) < 2:
+                return None
+            
+            tty = parts[0]
+            args = parts[1]
+            
+            # Verify it's a ttx process
+            if 'ttx' not in args:
+                return None
+            
+            # Verify it's for the correct IP and port
+            if self.session:
+                expected = "{} {}".format(self.session.ip, self.session.port)
+                if expected not in args:
+                    return None
+            
+            # Get tmux pane info
+            tmux_output = subprocess.check_output(
+                ['tmux', 'list-panes', '-a', '-F', '#{session_name}:#{window_index}.#{pane_index} #{pane_tty}'],
+                stderr=subprocess.DEVNULL
+            ).decode()
+            
+            # Match tty with tmux pane
+            for line in tmux_output.split('\n'):
+                if tty in line:
+                    # Extract pane identifier (everything before the tty)
+                    pane_info = line.split()[0]
+                    return pane_info
+            
+            return None
+            
+        except (subprocess.CalledProcessError, FileNotFoundError, IndexError):
             return None
     
     def close(self):
@@ -331,21 +374,23 @@ class TTXServer:
             self.remove_client(sock)
     
     def handle_client_init(self, client, data):
-        """Handle initial client connection data (IP:PORT:MODE)"""
+        """Handle initial client connection data (IP:PORT:MODE:PID)"""
         try:
             msg = data.decode().strip()
             parts = msg.split(':')
             
             if len(parts) < 2:
-                client.socket.sendall(b"Invalid format. Use IP:PORT or IP:PORT:rw\n")
+                client.socket.sendall(b"Invalid format. Use IP:PORT or IP:PORT:rw:pid\n")
                 self.remove_client(client.socket)
                 return
             
             ip = parts[0]
             port = int(parts[1])
             mode = parts[2] if len(parts) > 2 else 'ro'
+            pid = int(parts[3]) if len(parts) > 3 else None
             
             client.read_write = (mode == 'rw')
+            client.client_pid = pid
             
             # Find or create session
             session_key = (ip, port)
@@ -360,6 +405,9 @@ class TTXServer:
                 session = self.sessions[session_key]
             
             session.add_client(client)
+            
+            # Get tmux info now that session is set
+            client.tmux_info = client.get_tmux_info()
             
         except Exception as e:
             self.logger.error(f"Error in client init: {e}")
@@ -498,7 +546,14 @@ class TTXServer:
         current_time = time.time()
         
         for i, c in enumerate(client.session.clients, 1):
-            marker = '*' if c.is_primary else ' '
+            # Mark primary with '*', current client with '+', others with ' '
+            if c.is_primary:
+                marker = '*'
+            elif c == client:
+                marker = '+'
+            else:
+                marker = ' '
+            
             mode = 'RW' if (c.read_write or c.is_primary) else 'RO'
             idle_secs = int(current_time - c.last_input_time)
             
