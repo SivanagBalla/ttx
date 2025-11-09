@@ -275,12 +275,10 @@ class TTXServer:
                         fd = sock.fileno()
                         if fd >= 0:
                             read_sockets.append(sock)
-                        else:
-                            # Invalid file descriptor, skip it
-                            self.logger.debug(f"Skipping client with invalid fd: {fd}")
-                    except (OSError, ValueError) as e:
+                        # Invalid fd (like -1) means socket was closed, just skip silently
+                    except (OSError, ValueError):
                         # Socket is closed or invalid, skip it
-                        self.logger.debug(f"Skipping client with closed socket: {e}")
+                        pass
                 
                 # Add telnet process outputs
                 for session in self.sessions.values():
