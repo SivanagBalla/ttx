@@ -275,10 +275,16 @@ class TTXServer:
                         fd = sock.fileno()
                         if fd >= 0:
                             read_sockets.append(sock)
-                        # Invalid fd (like -1) means socket was closed, just skip silently
-                    except (OSError, ValueError):
-                        # Socket is closed or invalid, skip it
-                        pass
+                        else:
+                            # This should not happen - socket should be removed before closing
+                            self.logger.warning(f"Socket in clients dict has invalid fd: {fd}, removing")
+                            if sock in self.clients:
+                                del self.clients[sock]
+                    except (OSError, ValueError) as e:
+                        # Socket is closed or invalid
+                        self.logger.warning(f"Socket in clients dict is closed: {e}, removing")
+                        if sock in self.clients:
+                            del self.clients[sock]
                 
                 # Add telnet process outputs
                 for session in self.sessions.values():
@@ -626,8 +632,9 @@ class TTXServer:
                     if session_key in self.sessions:
                         del self.sessions[session_key]
             
-            client.close()
+            # Remove from dictionary BEFORE closing to avoid race condition
             del self.clients[sock]
+            client.close()
     
     def cleanup(self):
         """Cleanup on shutdown"""
