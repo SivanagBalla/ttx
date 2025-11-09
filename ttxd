@@ -218,8 +218,10 @@ class TTXServer:
                 
                 # Add telnet process outputs
                 for session in self.sessions.values():
-                    if session.process and session.running:
-                        read_sockets.append(session.process.stdout)
+                    if session.process and session.running and session.process.stdout:
+                        # Check if stdout is valid (not closed)
+                        if session.process.stdout.fileno() >= 0:
+                            read_sockets.append(session.process.stdout)
                 
                 readable, _, exceptional = select.select(read_sockets, [], read_sockets, 1.0)
                 
@@ -291,7 +293,11 @@ class TTXServer:
                 return
             
             # Normal mode - send to telnet if read-write enabled
-            if client.read_write or client.is_primary:
+            # Exception: Ctrl+C (0x03) is always sent regardless of read-only mode
+            if b'\x03' in data:
+                # Always send Ctrl+C
+                client.session.send_to_telnet(data)
+            elif client.read_write or client.is_primary:
                 client.session.send_to_telnet(data)
                 
         except Exception as e:
@@ -411,12 +417,16 @@ class TTXServer:
             client.socket.sendall(b"\r\nInput disabled (read-only)\r\n")
             
         else:
-            # Unknown command, pass to telnet
+            # Unknown command, pass to telnet command mode
+            # Only the client that sent this should go into telnet command mode
+            # We send the command directly without entering server command mode
             client.command_mode = False
             if client.session:
+                # Send Ctrl+] followed by the command only from this client's perspective
+                # But we need to handle this differently - send it to telnet directly
                 client.session.send_to_telnet(b'\x1d')  # Ctrl+]
                 client.session.send_to_telnet((cmd + '\n').encode())
-            client.socket.sendall(b"\r\n")
+            # Don't echo newline, let telnet output flow through normally
     
     def send_client_list(self, client):
         """Send list of clients for this session"""
