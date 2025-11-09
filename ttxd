@@ -95,7 +95,11 @@ class TelnetSession:
                 pass
     
     def remove_client(self, client):
-        """Remove a client from this session"""
+        """Remove a client from this session
+        Returns: (session_empty, clients_to_close) tuple
+        """
+        clients_to_close = []
+        
         if client in self.clients:
             self.clients.remove(client)
             self.logger.info(f"Removed client {client.addr} from {self.ip}:{self.port}")
@@ -112,19 +116,20 @@ class TelnetSession:
                 except:
                     pass
                 
-                # Close all other clients
-                for c in self.clients[:]:
+                # Mark all other clients for closure
+                clients_to_close = self.clients[:]
+                for c in clients_to_close:
                     try:
                         c.close()
                     except:
                         pass
                 self.stop()
-                return True
+                return (True, clients_to_close)
             
             # If no clients left, stop session
             if not self.clients:
                 self.stop()
-                return True
+                return (True, [])
             
             # Promote next client to primary if needed
             if not self.primary_client or self.primary_client not in self.clients:
@@ -133,7 +138,7 @@ class TelnetSession:
                     self.primary_client.is_primary = True
                     self.logger.info(f"Promoted client {self.primary_client.addr} to primary")
         
-        return len(self.clients) == 0
+        return (len(self.clients) == 0, [])
     
     def broadcast(self, data):
         """Send data to all connected clients"""
@@ -469,11 +474,7 @@ class TTXServer:
         
         if cmd == 'quit' or cmd == 'q':
             client.command_mode = False
-            if client.is_primary:
-                # Primary quit closes session
-                client.socket.sendall(b"\r\nClosing session...\r\n")
-                if client.session:
-                    client.session.remove_client(client)
+            client.socket.sendall(b"\r\nClosing session...\r\n")
             self.remove_client(client.socket)
             
         elif cmd == 'prim':
@@ -625,7 +626,13 @@ class TTXServer:
         client = self.clients.get(sock)
         if client:
             if client.session:
-                empty = client.session.remove_client(client)
+                empty, clients_to_close = client.session.remove_client(client)
+                
+                # Remove any additional clients that were closed by the session
+                for c in clients_to_close:
+                    if c.socket in self.clients:
+                        del self.clients[c.socket]
+                
                 if empty:
                     # Remove empty session
                     session_key = (client.session.ip, client.session.port)
@@ -633,7 +640,8 @@ class TTXServer:
                         del self.sessions[session_key]
             
             # Remove from dictionary BEFORE closing to avoid race condition
-            del self.clients[sock]
+            if sock in self.clients:
+                del self.clients[sock]
             client.close()
     
     def cleanup(self):
