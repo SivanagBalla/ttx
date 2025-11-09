@@ -518,16 +518,11 @@ class TTXServer:
             client.socket.sendall(b"\r\nInput disabled (read-only)\r\n")
             
         else:
-            # Unknown command, pass to telnet command mode
-            # Only the client that sent this should go into telnet command mode
-            # We send the command directly without entering server command mode
-            client.command_mode = False
-            if client.session:
-                # Send Ctrl+] followed by the command only from this client's perspective
-                # But we need to handle this differently - send it to telnet directly
-                client.session.send_to_telnet(b'\x1d')  # Ctrl+]
-                client.session.send_to_telnet((cmd + '\n').encode())
-            # Don't echo newline, let telnet output flow through normally
+            # Unknown command - show error
+            msg = "\r\nUnknown command: {}\r\n".format(cmd)
+            client.socket.sendall(msg.encode())
+            client.socket.sendall(b"Available commands: quit, prim, second, clist, enable, disable\r\n")
+            # Stay in command mode to show prompt again
     
     def check_readonly_notification(self, client, data):
         """Check if we should notify client they are in read-only mode"""
