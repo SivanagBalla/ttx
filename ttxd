@@ -359,6 +359,10 @@ class TTXServer:
                     cmd = client.command_buffer.strip()
                     if cmd:
                         self.execute_command(client, cmd)
+                    else:
+                        # Empty command - exit command mode
+                        client.command_mode = False
+                        client.socket.sendall(b"\r\n")
                     client.command_buffer = ""
                     
                     if client.command_mode:  # May have been changed by quit command
