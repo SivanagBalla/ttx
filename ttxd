@@ -463,7 +463,7 @@ class TTXServer:
         """Execute a command mode command"""
         self.logger.info(f"Client {client.addr} executing command: {cmd}")
         
-        if cmd == 'quit':
+        if cmd == 'quit' or cmd == 'q':
             client.command_mode = False
             if client.is_primary:
                 # Primary quit closes session
@@ -517,11 +517,22 @@ class TTXServer:
             client.ro_notified = False
             client.socket.sendall(b"\r\nInput disabled (read-only)\r\n")
             
+        elif cmd == 'send break' or cmd == 'send brk':
+            client.command_mode = False
+            if client.session:
+                # Send telnet break character (IAC BRK)
+                # IAC = 255 (0xFF), BRK = 243 (0xF3)
+                client.session.send_to_telnet(b'\xFF\xF3')
+                client.socket.sendall(b"\r\nBreak sent\r\n")
+                self.logger.info(f"Client {client.addr} sent break to telnet")
+            else:
+                client.socket.sendall(b"\r\nNo session\r\n")
+            
         else:
             # Unknown command - show error
             msg = "\r\nUnknown command: {}\r\n".format(cmd)
             client.socket.sendall(msg.encode())
-            client.socket.sendall(b"Available commands: quit, prim, second, clist, enable, disable\r\n")
+            client.socket.sendall(b"Available commands: quit (q), prim, second, clist, enable, disable, send break (send brk)\r\n")
             # Stay in command mode to show prompt again
     
     def check_readonly_notification(self, client, data):
