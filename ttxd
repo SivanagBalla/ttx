@@ -114,7 +114,10 @@ class TelnetSession:
                 
                 # Close all other clients
                 for c in self.clients[:]:
-                    c.close()
+                    try:
+                        c.close()
+                    except:
+                        pass
                 self.stop()
                 return True
             
@@ -289,7 +292,25 @@ class TTXServer:
                             # File descriptor is closed or invalid
                             session.running = False
                 
-                readable, _, exceptional = select.select(read_sockets, [], read_sockets, 1.0)
+                try:
+                    readable, _, exceptional = select.select(read_sockets, [], read_sockets, 1.0)
+                except (OSError, ValueError) as e:
+                    # File descriptor became invalid, clean up
+                    self.logger.debug(f"Select error (cleaning up invalid descriptors): {e}")
+                    # Clean up any invalid client sockets
+                    for sock in list(self.clients.keys()):
+                        try:
+                            sock.fileno()
+                        except:
+                            self.remove_client(sock)
+                    # Mark sessions with invalid stdout as not running
+                    for session in list(self.sessions.values()):
+                        if session.process and session.process.stdout:
+                            try:
+                                session.process.stdout.fileno()
+                            except:
+                                session.running = False
+                    continue
                 
                 for s in readable:
                     if s == self.server_socket:
