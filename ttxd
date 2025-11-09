@@ -164,6 +164,11 @@ class Client:
         self.command_buffer = ""
         self.last_input_time = time.time()
         
+        # Read-only mode tracking
+        self.ro_char_count = 0
+        self.ro_enter_count = 0
+        self.ro_notified = False
+        
         # Get tmux info
         self.tmux_info = self.get_tmux_info()
     
@@ -299,6 +304,9 @@ class TTXServer:
                 client.session.send_to_telnet(data)
             elif client.read_write or client.is_primary:
                 client.session.send_to_telnet(data)
+            else:
+                # Client is in read-only mode, track input and notify if needed
+                self.check_readonly_notification(client, data)
                 
         except Exception as e:
             self.logger.error(f"Error handling client data: {e}")
@@ -409,11 +417,19 @@ class TTXServer:
         elif cmd == 'enable':
             client.read_write = True
             client.command_mode = False
+            # Reset read-only tracking
+            client.ro_char_count = 0
+            client.ro_enter_count = 0
+            client.ro_notified = False
             client.socket.sendall(b"\r\nInput enabled\r\n")
             
         elif cmd == 'disable':
             client.read_write = False
             client.command_mode = False
+            # Reset read-only tracking
+            client.ro_char_count = 0
+            client.ro_enter_count = 0
+            client.ro_notified = False
             client.socket.sendall(b"\r\nInput disabled (read-only)\r\n")
             
         else:
@@ -427,6 +443,28 @@ class TTXServer:
                 client.session.send_to_telnet(b'\x1d')  # Ctrl+]
                 client.session.send_to_telnet((cmd + '\n').encode())
             # Don't echo newline, let telnet output flow through normally
+    
+    def check_readonly_notification(self, client, data):
+        """Check if we should notify client they are in read-only mode"""
+        # Count characters and enters
+        for byte in data:
+            if byte == ord('\n') or byte == ord('\r'):
+                client.ro_enter_count += 1
+            else:
+                # Don't count control characters except enter
+                if byte >= 32:
+                    client.ro_char_count += 1
+        
+        # Notify if threshold exceeded and not already notified
+        if not client.ro_notified:
+            if client.ro_char_count > 5 or client.ro_enter_count >= 3:
+                msg = "\r\n[Client is in read-only mode. Use 'enable' command (Ctrl+]) or reconnect with -rw flag]\r\n"
+                try:
+                    client.socket.sendall(msg.encode())
+                    client.ro_notified = True
+                    self.logger.info(f"Notified client {client.addr} about read-only mode")
+                except:
+                    pass
     
     def send_client_list(self, client):
         """Send list of clients for this session"""
@@ -442,12 +480,19 @@ class TTXServer:
             mode = 'RW' if (c.read_write or c.is_primary) else 'RO'
             idle_secs = int(current_time - c.last_input_time)
             
+            # Format idle time as Xd-HH:MM:SS
+            days = idle_secs // 86400
+            hours = (idle_secs % 86400) // 3600
+            minutes = (idle_secs % 3600) // 60
+            secs = idle_secs % 60
+            idle_str = f"{days}d-{hours:02d}:{minutes:02d}:{secs:02d}"
+            
             if c.tmux_info:
                 info = c.tmux_info
             else:
                 info = f"{c.addr[0]}:{c.addr[1]}"
             
-            lines.append(f"{marker} {i}. {info} [{mode}] idle:{idle_secs}s")
+            lines.append(f"{marker} {i}. {info} [{mode}] idle:{idle_str}")
         
         lines.append("===================\r\n")
         client.socket.sendall('\r\n'.join(lines).encode())
