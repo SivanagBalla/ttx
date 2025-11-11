@@ -18,7 +18,7 @@ SERVER_PORT = 6000
 def main():
     parser = argparse.ArgumentParser(description='TTX Client - Connect to telnet multiplexer')
     parser.add_argument('ip', help='Target IP address')
-    parser.add_argument('port', type=int, help='Target port')
+    parser.add_argument('port', type=int, nargs='?', default=23, help='Target port (default: 23)')
     parser.add_argument('-rw', action='store_true', help='Enable read-write mode (default is read-only for secondary)')
     parser.add_argument('-s', '--server', default=SERVER_HOST, help='TTX server address')
     parser.add_argument('-p', '--server-port', type=int, default=SERVER_PORT, help='TTX server port')
